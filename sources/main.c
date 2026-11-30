@@ -1,0 +1,441 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <string.h>
+#include <time.h>
+
+#include "raylib.h"
+#include "external/miniaudio.h"
+
+#include "pitchDetection.h"
+#include "display.h"
+#include "utils.h"
+
+#define SCREEN_WIDTH (450)
+#define SCREEN_HEIGHT (800)
+
+#define WINDOW_TITLE "Tunner"
+#define SCREEN_PAD 60
+
+#define Q_FACTOR 10
+#define FREQ_HIST_LEN 128
+#define SAMPLE_RATE 44100 // Hz
+#define FRAME_COUNT 4096
+#define RING_FRAMES (SAMPLE_RATE * 2)  // 2 sec of buffer
+
+#define QUEUE_CAPACITY 16
+
+
+typedef struct _ThreadData {
+    pthread_t id;
+    Workplace *workplace;
+    ma_bpf2 *filter;
+    size_t index;
+    float *input;
+    float freq;
+    float cent;
+    float targetFreq;
+    const char *targetNoteName;
+} ThreadData;
+
+
+typedef struct _Block {
+    float data[FRAME_COUNT];
+    size_t count;
+} Block;
+
+
+typedef struct _Queue {
+    Block slots[QUEUE_CAPACITY];
+    size_t head;
+    size_t tail;
+    size_t numElements;
+
+    pthread_mutex_t mutex;
+    pthread_cond_t notEmpty;
+    pthread_cond_t notFull;
+} Queue;
+
+
+typedef struct _WorkerData {
+    Queue *queue;
+    ThreadData *data;
+} WorkerData;
+
+
+typedef struct _AudioPipeline {
+    ma_pcm_rb ring;
+    Queue *queue[6];
+    atomic_bool running;
+} AudioPipeline;
+
+
+static AudioPipeline userData;
+static ThreadData threadsData[6];
+static WorkerData workersData[6];
+
+
+void queueInit(Queue *q)
+{
+    memset(q, 0, sizeof(*q));
+    pthread_mutex_init(&q->mutex, NULL);
+    pthread_cond_init(&q->notEmpty, NULL);
+    pthread_cond_init(&q->notFull, NULL);
+}
+
+
+void queueUninit(Queue *q)
+{
+    pthread_mutex_destroy(&q->mutex);
+    pthread_cond_destroy(&q->notEmpty);
+    pthread_cond_destroy(&q->notFull);
+}
+
+
+bool queueGet(Queue *q, Block *block)
+{
+    bool status = false;
+
+    struct timespec timeout;
+
+    clock_gettime(CLOCK_REALTIME, &timeout);
+    timeout.tv_nsec += 50 * 1000000;
+    if (timeout.tv_nsec >= 1000000000) {
+        timeout.tv_sec++;
+        timeout.tv_nsec -= 1000000000;
+    }
+
+    pthread_mutex_lock(&q->mutex);
+
+    while (q->numElements == 0 && userData.running) {
+        if (pthread_cond_timedwait(&q->notEmpty, &q->mutex, &timeout) != 0) {
+            break;
+        }
+    }
+
+    if (q->numElements > 0)
+    {
+        *block = q->slots[q->head];
+        q->head = (q->head + 1) % QUEUE_CAPACITY;
+        q->numElements--;
+
+        status = true;
+
+        pthread_cond_signal(&q->notFull);
+
+    }
+    pthread_mutex_unlock(&q->mutex);
+
+    return status;
+}
+
+
+bool queuePush(Queue *q, Block *block)
+{
+    bool status = false;
+    pthread_mutex_lock(&q->mutex);
+    if (q->numElements < QUEUE_CAPACITY)
+    {
+        q->slots[q->tail] = *block;
+
+        q->tail = (q->tail + 1) % QUEUE_CAPACITY;
+        q->numElements++;
+
+        pthread_cond_signal(&q->notEmpty);
+
+        status = true;
+    }
+    pthread_mutex_unlock(&q->mutex);
+
+    return status;
+
+}
+
+void dataCallback(ma_device *pDevice, void *pOutput, const void *pInput, ma_uint32 frameCount)
+{
+    AudioPipeline *pipeline = (AudioPipeline *)pDevice->pUserData;
+
+    float *input = (float *)pInput;
+    size_t count = (frameCount < FRAME_COUNT) ? frameCount : FRAME_COUNT;
+
+    if (input == NULL || frameCount == 0)
+    {
+        return;
+    }
+
+    ma_uint32 writableFrames;
+    void *pWrite;
+    size_t remaining = count;
+    float *src = input;
+    while (remaining > 0)
+    {
+        writableFrames = remaining;
+        ma_result result = ma_pcm_rb_acquire_write(&pipeline->ring, &writableFrames, &pWrite);
+        if (result != MA_SUCCESS || writableFrames == 0)
+        {
+            break;
+        }
+        memcpy(pWrite, src, writableFrames * sizeof(float));
+
+        result = ma_pcm_rb_commit_write(&pipeline->ring, writableFrames);
+        if (result != MA_SUCCESS)
+        {
+            break;
+        }
+
+        src += writableFrames;
+        remaining -= writableFrames;
+
+    }
+}
+
+
+void *dispacher(void *args)
+{
+
+    AudioPipeline *pipeline = (AudioPipeline *)args;
+
+    float buf[FRAME_COUNT];
+    size_t filled = 0;
+    while (atomic_load(&pipeline->running))
+    {
+
+        size_t available = ma_pcm_rb_available_read(&pipeline->ring);
+        size_t wanted = FRAME_COUNT - filled;
+
+        if (available < wanted)
+        {
+            // skip until the buffer gets filled
+            struct timespec ts = {0, 2 * 1000000}; /* 2 ms */
+            nanosleep(&ts, NULL);
+            continue;
+        }
+
+        void * pRead;
+        ma_uint32 count = wanted;
+        ma_result result = ma_pcm_rb_acquire_read(&pipeline->ring, &count, &pRead);
+        if (result != MA_SUCCESS)
+        {
+            continue;
+        }
+
+        memcpy(buf + filled, pRead, count * sizeof(float));
+
+        result = ma_pcm_rb_commit_read(&pipeline->ring, count);
+        if (result != MA_SUCCESS) {
+            continue;
+        }
+
+        filled += count;
+        // Continue until the buffer is full
+        if (filled < FRAME_COUNT)
+        {
+            continue;
+        }
+
+        for (size_t i = 0; i < 6; i++)
+        {
+            Block block;
+            memcpy(block.data, buf, FRAME_COUNT * sizeof(float));
+            block.count = FRAME_COUNT;
+
+            queuePush(pipeline->queue[i], &block);
+        }
+        filled = 0;
+    }
+
+    return NULL;
+}
+
+void *detectPitch(void *args)
+{
+    WorkerData *workerData = (WorkerData *)args;
+    Queue *queue = workerData->queue;
+    ThreadData* threadData = workerData->data;
+
+    Block block;
+    while (userData.running)
+    {
+        if (queueGet(queue, &block))
+        {
+            ma_bpf2_process_pcm_frames(threadData->filter, threadData->workplace->buff0, block.data, block.count);
+            float currFreq = YINPitchDetection(threadData->workplace->buff0, block.count, SAMPLE_RATE, threadData->workplace);
+            // float currFreq = autoCorrelationPitchDetection(threadData->workplace->buff0, count, SAMPLE_RATE, threadData->workplace);
+            currFreq = isfinite(currFreq) ? currFreq : threadsData->freq;
+            threadData->freq = Lerp(threadData->freq, currFreq, 0.9); // Smooth transitions
+            threadData->cent = CENT(threadData->targetFreq, threadData->freq);
+        }
+    }
+
+    return NULL;
+}
+
+
+int main(void)
+{
+    pthread_t dispatcherId;
+    memset(&userData, 0, sizeof(userData));
+
+    InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, WINDOW_TITLE);
+    printf("Window init done\n");
+    SetTargetFPS(60);
+    printf("FPS set\n");
+
+    static const int targetNote[6] = {
+        28, 33, 38, 43, 47, 52
+    };
+    static const char *targetNoteName[6] = {
+        "E2", "A2", "D3", "G3", "B3", "E4"
+    };
+
+
+    for (int i = 0; i < 6; i++)
+    {
+        float freq = powf(2.f, (targetNote[i] - 57.f) / 12.f) * A4_HZ;
+        ma_bpf2_config config = ma_bpf2_config_init(ma_format_f32, 1, SAMPLE_RATE, freq, Q_FACTOR);
+        ma_bpf2 *filter = malloc(sizeof(ma_bpf2));
+
+        ma_result result = ma_bpf2_init(&config, NULL, filter);
+        if (result != MA_SUCCESS)
+        {
+            perror("Error initializing the filter");
+            return -1;
+        }
+        threadsData[i].filter = filter;
+
+        Workplace *workplace = workplace_init(FRAME_COUNT);
+        if (workplace == NULL)
+        {
+            perror("Error initializing the workplace buffers");
+            return -1;
+        }
+        threadsData[i].workplace = workplace;
+
+        threadsData[i].id = 0;
+        threadsData[i].index = i;
+        threadsData[i].freq = 0;
+        threadsData[i].cent = 0;
+        threadsData[i].targetFreq = freq;
+        threadsData[i].targetNoteName = targetNoteName[i];
+
+        Queue *q = malloc(sizeof(Queue));
+        userData.queue[i] = q;
+
+    }
+
+    for (int i = 0; i < 6; i++) {
+        printf("Filter %p, Freq %f\n", threadsData[i].filter, threadsData[i].targetFreq);
+        printf("Filter %p, a1 %f, a2 %f\n", threadsData[i].filter, threadsData[i].filter->bq.a1.f32, threadsData[i].filter->bq.a2.f32);
+        printf("Filter %p, b0 %f, b1 %f, b2 %f\n", threadsData[i].filter, threadsData[i].filter->bq.b0.f32, threadsData[i].filter->bq.b1.f32, threadsData[i].filter->bq.b2.f32);
+    }
+
+    printf("thread data allocated\n");
+
+   ma_context audioContext;
+    if (ma_context_init(NULL, 0, NULL, &audioContext) != MA_SUCCESS)
+    {
+        perror("Error initializing the audio context");
+        return -1;
+    }
+    printf("Context initialized\n");
+
+
+    ma_result result = ma_pcm_rb_init(ma_format_f32, 1, RING_FRAMES, NULL, NULL, &userData.ring);
+    if (result != MA_SUCCESS)
+    {
+        perror("Error creating the ring buffer");
+        return -1;
+    }
+
+    ma_device_config audioConfig = ma_device_config_init(ma_device_type_capture);
+    audioConfig.capture.format = ma_format_f32;
+    audioConfig.capture.channels = 1;
+    audioConfig.periodSizeInFrames = FRAME_COUNT;
+    audioConfig.sampleRate = SAMPLE_RATE;
+    audioConfig.pUserData = &userData;
+    audioConfig.dataCallback = dataCallback;
+
+    ma_device audioDevice;
+    if (ma_device_init(&audioContext, &audioConfig, &audioDevice) != MA_SUCCESS)
+    {
+        perror("Error initializing the audio device");
+        return -1;
+    }
+    printf("Device initialized\n");
+
+    if (ma_device_start(&audioDevice) != MA_SUCCESS)
+    {
+        perror("Failed to start the audio device\n");
+        return -1;
+    }
+    printf("Device started\n");
+
+    atomic_store(&userData.running, true);
+
+    pthread_create(&dispatcherId, NULL, dispacher, &userData);
+
+    for (int i = 0; i < 6; i++)
+    {
+        queueInit(userData.queue[i]);
+        workersData[i].data = &threadsData[i];
+        workersData[i].queue = userData.queue[i];
+        pthread_create(&threadsData[i].id, NULL, detectPitch, &workersData[i]);
+    }
+
+    const char fmt[] = "%s (%02.0f)";
+    while (!WindowShouldClose())
+    {
+        BeginDrawing();
+
+        DrawFPS(10, 10);
+
+        ClearBackground(RAYWHITE);
+        for (int i = 0; i < 6; i++)
+        {
+            printf("Filter %d, freq %f, name: %s, cents: %f\n", i, threadsData[i].freq, threadsData[i].targetNoteName, threadsData[i].cent);
+
+            int sz = snprintf(NULL, 0, fmt, threadsData[i].targetNoteName, threadsData[i].cent);
+            char buf[sz + 1]; // note + 1 for terminating null byte
+            snprintf(buf, sizeof buf, fmt, threadsData[i].targetNoteName, threadsData[i].cent);
+
+            int y = i * (SCREEN_HEIGHT - 2 * SCREEN_PAD) / 6 + SCREEN_PAD;
+            displayFreq(SCREEN_WIDTH / 2, y, threadsData[i].cent, buf);
+        }
+
+        EndDrawing();
+
+    }
+    atomic_store(&userData.running, false);
+
+
+    CloseWindow();
+    printf("Window close\n");
+
+    ma_device_uninit(&audioDevice);
+    ma_context_uninit(&audioContext);
+    ma_pcm_rb_uninit(&userData.ring);
+
+    pthread_join(dispatcherId, NULL);
+    for (int i = 0; i < 6; i++)
+    {
+        pthread_mutex_lock(&workersData[i].queue->mutex);
+        pthread_cond_broadcast(&workersData[i].queue->notEmpty);
+        pthread_mutex_unlock(&workersData[i].queue->mutex);
+
+        pthread_join(threadsData[i].id, NULL);
+        ma_bpf2_uninit(threadsData[i].filter, NULL);
+        printf("Filter free\n");
+        workplace_uninit(threadsData[i].workplace);
+        printf("workplace free\n");
+        free(threadsData[i].filter);
+        printf("filter pointer free\n");
+
+        queueUninit(workersData[i].queue);
+        free(workersData[i].queue);
+
+    }
+
+
+    return 0;
+}
