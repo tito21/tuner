@@ -27,8 +27,7 @@
 #define QUEUE_CAPACITY 16
 
 
-typedef struct _ThreadData {
-    pthread_t id;
+typedef struct _PitchDetectionData {
     Workplace *workplace;
     ma_bpf2 *filter;
     size_t index;
@@ -37,7 +36,7 @@ typedef struct _ThreadData {
     float cent;
     float targetFreq;
     const char *targetNoteName;
-} ThreadData;
+} PitchDetectionData;
 
 
 typedef struct _Block {
@@ -59,21 +58,27 @@ typedef struct _Queue {
 
 
 typedef struct _WorkerData {
+    pthread_t id;
     Queue *queue;
-    ThreadData *data;
+    PitchDetectionData *data;
 } WorkerData;
 
 
 typedef struct _AudioPipeline {
     ma_pcm_rb ring;
     Queue *queue[6];
+    Queue *singleNoteQueue;
     atomic_bool running;
+    atomic_bool singleNote;
 } AudioPipeline;
 
 
 static AudioPipeline userData;
-static ThreadData threadsData[6];
+static PitchDetectionData pitchDetectorsData[6];
 static WorkerData workersData[6];
+
+static PitchDetectionData singleDetectorData;
+static WorkerData singleNoteWorkerData;
 
 
 void queueInit(Queue *q)
@@ -151,6 +156,22 @@ bool queuePush(Queue *q, Block *block)
     return status;
 
 }
+
+
+void pitchDetectorInit(PitchDetectionData *detector)
+{
+    Workplace *workplace = workplace_init(FRAME_COUNT);
+    if (workplace == NULL)
+    {
+        perror("Error initializing the workplace buffers");
+        return;
+    }
+    detector->workplace = workplace;
+
+    detector->freq = 0;
+    detector->cent = 0;
+}
+
 
 void dataCallback(ma_device *pDevice, void *pOutput, const void *pInput, ma_uint32 frameCount)
 {
@@ -234,13 +255,22 @@ void *dispacher(void *args)
             continue;
         }
 
-        for (size_t i = 0; i < 6; i++)
+        if (atomic_load(&pipeline->singleNote))
         {
             Block block;
             memcpy(block.data, buf, FRAME_COUNT * sizeof(float));
             block.count = FRAME_COUNT;
-
-            queuePush(pipeline->queue[i], &block);
+            queuePush(pipeline->singleNoteQueue, &block);
+        }
+        else
+        {
+            for (size_t i = 0; i < 6; i++)
+            {
+                Block block;
+                memcpy(block.data, buf, FRAME_COUNT * sizeof(float));
+                block.count = FRAME_COUNT;
+                queuePush(pipeline->queue[i], &block);
+            }
         }
         filled = 0;
     }
@@ -252,19 +282,31 @@ void *detectPitch(void *args)
 {
     WorkerData *workerData = (WorkerData *)args;
     Queue *queue = workerData->queue;
-    ThreadData* threadData = workerData->data;
+    PitchDetectionData* detectorData = workerData->data;
 
     Block block;
     while (userData.running)
     {
         if (queueGet(queue, &block))
         {
-            ma_bpf2_process_pcm_frames(threadData->filter, threadData->workplace->buff0, block.data, block.count);
-            float currFreq = YINPitchDetection(threadData->workplace->buff0, block.count, SAMPLE_RATE, threadData->workplace);
-            // float currFreq = autoCorrelationPitchDetection(threadData->workplace->buff0, count, SAMPLE_RATE, threadData->workplace);
-            currFreq = isfinite(currFreq) ? currFreq : threadsData->freq;
-            threadData->freq = Lerp(threadData->freq, currFreq, 0.9); // Smooth transitions
-            threadData->cent = CENT(threadData->targetFreq, threadData->freq);
+            if (detectorData->filter != NULL)
+            {
+                ma_bpf2_process_pcm_frames(detectorData->filter, detectorData->workplace->buff0, block.data, block.count);
+            }
+            else {
+                detectorData->workplace->buff0 = block.data;
+            }
+            float currFreq = YINPitchDetection(detectorData->workplace->buff0, block.count, SAMPLE_RATE, detectorData->workplace);
+            // float currFreq = autoCorrelationPitchDetection(detectorData->workplace->buff0, count, SAMPLE_RATE, detectorData->workplace);
+            currFreq = isfinite(currFreq) ? currFreq : pitchDetectorsData->freq;
+            detectorData->freq = Lerp(detectorData->freq, currFreq, 0.9); // Smooth transitions
+            float targetFreq = detectorData->targetFreq;
+            if (isnan(targetFreq))
+            {
+                targetFreq = closestNote(detectorData->freq);
+                detectorData->targetNoteName = noteName(targetFreq);
+            }
+            detectorData->cent = CENT(targetFreq, detectorData->freq);
         }
     }
 
@@ -302,22 +344,12 @@ int main(void)
             perror("Error initializing the filter");
             return -1;
         }
-        threadsData[i].filter = filter;
+        pitchDetectorsData[i].filter = filter;
 
-        Workplace *workplace = workplace_init(FRAME_COUNT);
-        if (workplace == NULL)
-        {
-            perror("Error initializing the workplace buffers");
-            return -1;
-        }
-        threadsData[i].workplace = workplace;
-
-        threadsData[i].id = 0;
-        threadsData[i].index = i;
-        threadsData[i].freq = 0;
-        threadsData[i].cent = 0;
-        threadsData[i].targetFreq = freq;
-        threadsData[i].targetNoteName = targetNoteName[i];
+        pitchDetectorInit(&pitchDetectorsData[i]);
+        pitchDetectorsData[i].index = i;
+        pitchDetectorsData[i].targetFreq = freq;
+        pitchDetectorsData[i].targetNoteName = targetNoteName[i];
 
         Queue *q = malloc(sizeof(Queue));
         userData.queue[i] = q;
@@ -325,9 +357,9 @@ int main(void)
     }
 
     for (int i = 0; i < 6; i++) {
-        printf("Filter %p, Freq %f\n", threadsData[i].filter, threadsData[i].targetFreq);
-        printf("Filter %p, a1 %f, a2 %f\n", threadsData[i].filter, threadsData[i].filter->bq.a1.f32, threadsData[i].filter->bq.a2.f32);
-        printf("Filter %p, b0 %f, b1 %f, b2 %f\n", threadsData[i].filter, threadsData[i].filter->bq.b0.f32, threadsData[i].filter->bq.b1.f32, threadsData[i].filter->bq.b2.f32);
+        printf("Filter %p, Freq %f\n", pitchDetectorsData[i].filter, pitchDetectorsData[i].targetFreq);
+        printf("Filter %p, a1 %f, a2 %f\n", pitchDetectorsData[i].filter, pitchDetectorsData[i].filter->bq.a1.f32, pitchDetectorsData[i].filter->bq.a2.f32);
+        printf("Filter %p, b0 %f, b1 %f, b2 %f\n", pitchDetectorsData[i].filter, pitchDetectorsData[i].filter->bq.b0.f32, pitchDetectorsData[i].filter->bq.b1.f32, pitchDetectorsData[i].filter->bq.b2.f32);
     }
 
     printf("thread data allocated\n");
@@ -373,15 +405,30 @@ int main(void)
 
     atomic_store(&userData.running, true);
 
+    atomic_store(&userData.singleNote, true);
+    Queue *q = malloc(sizeof(Queue));
+    userData.singleNoteQueue = q;
+
     pthread_create(&dispatcherId, NULL, dispacher, &userData);
 
     for (int i = 0; i < 6; i++)
     {
         queueInit(userData.queue[i]);
-        workersData[i].data = &threadsData[i];
+        workersData[i].data = &pitchDetectorsData[i];
         workersData[i].queue = userData.queue[i];
-        pthread_create(&threadsData[i].id, NULL, detectPitch, &workersData[i]);
+        pthread_create(&workersData[i].id, NULL, detectPitch, &workersData[i]);
     }
+
+    pitchDetectorInit(&singleDetectorData);
+    singleDetectorData.index = -1;
+    singleDetectorData.targetFreq = NAN;
+    singleDetectorData.targetNoteName = NULL;
+
+    queueInit(userData.singleNoteQueue);
+    singleNoteWorkerData.data = &singleDetectorData;
+    singleNoteWorkerData.queue = userData.singleNoteQueue;
+    pthread_create(&singleNoteWorkerData.id, NULL, detectPitch, &singleNoteWorkerData);
+
 
     const char fmt[] = "%s (%02.0f)";
     while (!WindowShouldClose())
@@ -391,18 +438,33 @@ int main(void)
         DrawFPS(10, 10);
 
         ClearBackground(RAYWHITE);
-        for (int i = 0; i < 6; i++)
+
+        if (atomic_load(&userData.singleNote))
         {
-            printf("Filter %d, freq %f, name: %s, cents: %f\n", i, threadsData[i].freq, threadsData[i].targetNoteName, threadsData[i].cent);
 
-            int sz = snprintf(NULL, 0, fmt, threadsData[i].targetNoteName, threadsData[i].cent);
+            printf("Filter single note: freq %f, target freq: %f, name: %s, cents: %f\n", singleDetectorData.freq, singleDetectorData.targetFreq, singleDetectorData.targetNoteName, singleDetectorData.cent);
+
+            int sz = snprintf(NULL, 0, fmt, singleDetectorData.targetNoteName, singleDetectorData.cent);
             char buf[sz + 1]; // note + 1 for terminating null byte
-            snprintf(buf, sizeof buf, fmt, threadsData[i].targetNoteName, threadsData[i].cent);
+            snprintf(buf, sizeof buf, fmt, singleDetectorData.targetNoteName, singleDetectorData.cent);
 
-            int y = i * (SCREEN_HEIGHT - 2 * SCREEN_PAD) / 6 + SCREEN_PAD;
-            displayFreq(SCREEN_WIDTH / 2, y, threadsData[i].cent, buf);
+            int y = (SCREEN_HEIGHT - 2 * SCREEN_PAD) / 2 + SCREEN_PAD;
+            displayFreq(SCREEN_WIDTH / 2, y, singleDetectorData.cent, buf);
         }
+        else
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                printf("Filter %d, freq %f, name: %s, cents: %f\n", i, pitchDetectorsData[i].freq, pitchDetectorsData[i].targetNoteName, pitchDetectorsData[i].cent);
 
+                int sz = snprintf(NULL, 0, fmt, pitchDetectorsData[i].targetNoteName, pitchDetectorsData[i].cent);
+                char buf[sz + 1]; // note + 1 for terminating null byte
+                snprintf(buf, sizeof buf, fmt, pitchDetectorsData[i].targetNoteName, pitchDetectorsData[i].cent);
+
+                int y = i * (SCREEN_HEIGHT - 2 * SCREEN_PAD) / 6 + SCREEN_PAD;
+                displayFreq(SCREEN_WIDTH / 2, y, pitchDetectorsData[i].cent, buf);
+            }
+        }
         EndDrawing();
 
     }
@@ -417,25 +479,31 @@ int main(void)
     ma_pcm_rb_uninit(&userData.ring);
 
     pthread_join(dispatcherId, NULL);
+
+    pthread_mutex_lock(&singleNoteWorkerData.queue->mutex);
+    pthread_cond_broadcast(&singleNoteWorkerData.queue->notEmpty);
+    pthread_mutex_unlock(&singleNoteWorkerData.queue->mutex);
+    queueUninit(singleNoteWorkerData.queue);
+    free(singleNoteWorkerData.queue);
+
     for (int i = 0; i < 6; i++)
     {
         pthread_mutex_lock(&workersData[i].queue->mutex);
         pthread_cond_broadcast(&workersData[i].queue->notEmpty);
         pthread_mutex_unlock(&workersData[i].queue->mutex);
 
-        pthread_join(threadsData[i].id, NULL);
-        ma_bpf2_uninit(threadsData[i].filter, NULL);
+        pthread_join(workersData[i].id, NULL);
+        ma_bpf2_uninit(pitchDetectorsData[i].filter, NULL);
         printf("Filter free\n");
-        workplace_uninit(threadsData[i].workplace);
+        workplace_uninit(pitchDetectorsData[i].workplace);
         printf("workplace free\n");
-        free(threadsData[i].filter);
+        free(pitchDetectorsData[i].filter);
         printf("filter pointer free\n");
 
         queueUninit(workersData[i].queue);
         free(workersData[i].queue);
 
     }
-
 
     return 0;
 }
