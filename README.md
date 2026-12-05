@@ -10,6 +10,8 @@ The pitch detection uses the YIN algorithm (de Cheveigné & Kawahara, 2002)
 - [ ] Measure the accuracy of the algorithm
 - [ ] Configure and build as an Android App
 - [ ] Switch to single string mode one only one string is played
+- [ ] Stop detection if silence (hold previous note)
+
 
 # Build
 

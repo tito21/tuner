@@ -18,7 +18,7 @@
 #define WINDOW_TITLE "Tunner"
 #define SCREEN_PAD 60
 
-#define Q_FACTOR 10
+#define Q_FACTOR 0.7071067811865475f
 #define FREQ_HIST_LEN 128
 #define SAMPLE_RATE 44100 // Hz
 #define FRAME_COUNT 4096
@@ -36,12 +36,14 @@ typedef struct _PitchDetectionData {
     float cent;
     float targetFreq;
     const char *targetNoteName;
+    uint64_t latency_ns;
 } PitchDetectionData;
 
 
 typedef struct _Block {
     float data[FRAME_COUNT];
     size_t count;
+    uint64_t timestamp;
 } Block;
 
 
@@ -79,6 +81,14 @@ static WorkerData workersData[6];
 
 static PitchDetectionData singleDetectorData;
 static WorkerData singleNoteWorkerData;
+
+
+uint64_t currentTime()
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 
 void queueInit(Queue *q)
@@ -255,11 +265,14 @@ void *dispacher(void *args)
             continue;
         }
 
+        printf("Start coping\n");
+        uint64_t start = currentTime();
         if (atomic_load(&pipeline->singleNote))
         {
             Block block;
             memcpy(block.data, buf, FRAME_COUNT * sizeof(float));
             block.count = FRAME_COUNT;
+            block.timestamp = currentTime();
             queuePush(pipeline->singleNoteQueue, &block);
         }
         else
@@ -269,9 +282,11 @@ void *dispacher(void *args)
                 Block block;
                 memcpy(block.data, buf, FRAME_COUNT * sizeof(float));
                 block.count = FRAME_COUNT;
+                block.timestamp = currentTime();
                 queuePush(pipeline->queue[i], &block);
             }
         }
+        printf("End coping %llu\n", currentTime() - start);
         filled = 0;
     }
 
@@ -296,7 +311,7 @@ void *detectPitch(void *args)
             else {
                 detectorData->workplace->buff0 = block.data;
             }
-            float currFreq = YINPitchDetection(detectorData->workplace->buff0, block.count, SAMPLE_RATE, detectorData->workplace);
+            float currFreq = YINPitchDetectionSinglePass(detectorData->workplace->buff0, block.count, SAMPLE_RATE, detectorData->workplace);
             // float currFreq = autoCorrelationPitchDetection(detectorData->workplace->buff0, count, SAMPLE_RATE, detectorData->workplace);
             currFreq = isfinite(currFreq) ? currFreq : pitchDetectorsData->freq;
             detectorData->freq = Lerp(detectorData->freq, currFreq, 0.9); // Smooth transitions
@@ -307,6 +322,9 @@ void *detectPitch(void *args)
                 detectorData->targetNoteName = noteName(targetFreq);
             }
             detectorData->cent = CENT(targetFreq, detectorData->freq);
+            uint64_t end = currentTime();
+            detectorData->latency_ns = end - block.timestamp;
+            // printf("Start %llu, End %llu, Latency %llu\n", block.timestamp, end, detectorData->latency_ns);
         }
     }
 
@@ -405,6 +423,7 @@ int main(void)
 
     atomic_store(&userData.running, true);
 
+    // atomic_store(&userData.singleNote, false);
     atomic_store(&userData.singleNote, true);
     Queue *q = malloc(sizeof(Queue));
     userData.singleNoteQueue = q;
@@ -442,7 +461,7 @@ int main(void)
         if (atomic_load(&userData.singleNote))
         {
 
-            printf("Filter single note: freq %f, target freq: %f, name: %s, cents: %f\n", singleDetectorData.freq, singleDetectorData.targetFreq, singleDetectorData.targetNoteName, singleDetectorData.cent);
+            printf("Filter single note: latency %llu, freq %f, name: %s, cents: %f\n", singleDetectorData.latency_ns, singleDetectorData.freq, singleDetectorData.targetNoteName, singleDetectorData.cent);
 
             int sz = snprintf(NULL, 0, fmt, singleDetectorData.targetNoteName, singleDetectorData.cent);
             char buf[sz + 1]; // note + 1 for terminating null byte
@@ -455,7 +474,7 @@ int main(void)
         {
             for (int i = 0; i < 6; i++)
             {
-                printf("Filter %d, freq %f, name: %s, cents: %f\n", i, pitchDetectorsData[i].freq, pitchDetectorsData[i].targetNoteName, pitchDetectorsData[i].cent);
+                printf("Filter %d, latency %llu, freq %f, name: %s, cents: %f\n", i, pitchDetectorsData[i].latency_ns, pitchDetectorsData[i].freq, pitchDetectorsData[i].targetNoteName, pitchDetectorsData[i].cent);
 
                 int sz = snprintf(NULL, 0, fmt, pitchDetectorsData[i].targetNoteName, pitchDetectorsData[i].cent);
                 char buf[sz + 1]; // note + 1 for terminating null byte

@@ -29,3 +29,5 @@ void CMNdfferenceFunction(float *buff, float *out, size_t numSamples);
 
 float YINPitchDetection(float *buff, size_t numSamples, unsigned int sampleRate, Workplace *workplace);
 float autoCorrelationPitchDetection(float *buff, size_t numSamples, unsigned int sampleRate, Workplace *workplace);
+
+float YINPitchDetectionSinglePass(float *buff, size_t numSamples, unsigned int sampleRate, Workplace *workplace);

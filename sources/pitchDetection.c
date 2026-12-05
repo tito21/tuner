@@ -181,6 +181,7 @@ void differenceFunction(float *buff, float *out, size_t numSamples)
     }
 }
 
+
 void CMNdifferenceFunction(float *df, float *out, size_t numSamples)
 {
     float sum = df[0];
@@ -289,7 +290,6 @@ float autoCorrelationPitchDetection(float *buff, size_t numSamples, unsigned int
 
 float YINPitchDetection(float *buff, size_t numSamples, unsigned int sampleRate, Workplace *workplace)
 {
-    // TODO: Combine computations of difference and CMN functions in a single loop
     // TODO: Use the fft to calculate the differences see:
     // - https://github.com/JorenSix/TarsosDSP/blob/master/core/src/main/java/be/tarsos/dsp/pitch/FastYin.java
     // - https://github.com/aubio/aubio/blob/master/src/pitch/pitchyinfast.c
@@ -302,4 +302,65 @@ float YINPitchDetection(float *buff, size_t numSamples, unsigned int sampleRate,
     float freq = FREQ(sampleRate, lagMin);
 
     return freq;
+}
+
+
+float YINPitchDetectionSinglePass(float *buff, size_t numSamples, unsigned int sampleRate, Workplace *workplace)
+{
+    float *df = workplace->buff1;
+    float *cmndf = workplace->buff2;
+
+    float alpha = 0.1;
+
+    float sum = 0.0;
+    cmndf[0] = 1.0;
+    float min = INFINITY;
+    size_t i_min = numSamples - 1;
+    for (size_t tau = 0; tau < numSamples; tau++)
+    {
+        // Difference function
+        float sum_df = 0.0;
+        for (size_t j = 0; j < numSamples; j++)
+        {
+            size_t shift = j + tau;
+            float buffShift = (shift < numSamples) ? buff[shift] : 0.0;
+            sum_df += powf((buff[j] - buffShift), 2.0);
+        }
+        df[tau] = sum_df;
+
+        // Cumulative mean normalized difference function
+        sum += sum_df;
+        if (tau > 1)
+        {
+            float avg = sum / tau;
+            cmndf[tau] = (avg == 0.0f) ? 1.0f : sum_df / avg;
+            // cmndf[tau] = sum_df / avg;
+
+            // Save the minimun if no value is less than alpha
+            if (cmndf[tau] < min)
+            {
+                min = cmndf[tau];
+                i_min = tau;
+            }
+        }
+
+        // Test if the previous point was a local minimun
+        if (tau > 2)
+        {
+            if ((cmndf[tau - 1] < cmndf[tau]) && (cmndf[tau - 1] < cmndf[tau - 2]) && (cmndf[tau - 1] < alpha))
+            {
+                float lagMin = parabolicInterpolation(df, tau - 1);
+                // printf("Early df %f %f %f, tau %zu, lag interp %f\n", df[tau - 2], df[tau - 1], df[tau], tau - 1, lagMin);
+                float freq = FREQ(sampleRate, lagMin);
+                return freq;
+            }
+        }
+    }
+
+    printf("No value bellow alpha found\n");
+    float lagMin = parabolicInterpolation(df, i_min);
+    // printf("New df %f %f %f, tau %zu, lag interp %f\n", df[i_min - 1], df[i_min], df[i_min + 1], i_min, lagMin);
+    float freq = FREQ(sampleRate, lagMin);
+    return freq;
+
 }

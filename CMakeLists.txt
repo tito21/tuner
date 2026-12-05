@@ -32,6 +32,11 @@ target_sources(${PROJECT_NAME} PRIVATE ${PROJECT_SOURCES})
 target_include_directories(${PROJECT_NAME} PRIVATE ${PROJECT_INCLUDE})
 target_link_libraries(${PROJECT_NAME} PRIVATE raylib)
 
+# Add test/profile executable
+add_executable(profile "${CMAKE_CURRENT_LIST_DIR}/tests/profile.c" "${CMAKE_CURRENT_LIST_DIR}/sources/pitchDetection.c" "${CMAKE_CURRENT_LIST_DIR}/sources/utils.c")
+target_include_directories(profile PRIVATE ${PROJECT_INCLUDE})
+target_link_libraries(profile PRIVATE raylib)
+
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(BUILD_FLAGS "-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer")
