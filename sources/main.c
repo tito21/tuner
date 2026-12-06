@@ -24,7 +24,7 @@
 #define FRAME_COUNT 4096
 #define RING_FRAMES (SAMPLE_RATE * 2)  // 2 sec of buffer
 
-#define QUEUE_CAPACITY 16
+#define QUEUE_CAPACITY 1
 
 
 typedef struct _PitchDetectionData {
@@ -148,23 +148,22 @@ bool queueGet(Queue *q, Block *block)
 
 bool queuePush(Queue *q, Block *block)
 {
-    bool status = false;
     pthread_mutex_lock(&q->mutex);
-    if (q->numElements < QUEUE_CAPACITY)
+    if (q->numElements == QUEUE_CAPACITY)
     {
-        q->slots[q->tail] = *block;
-
-        q->tail = (q->tail + 1) % QUEUE_CAPACITY;
-        q->numElements++;
-
-        pthread_cond_signal(&q->notEmpty);
-
-        status = true;
+        // Drop the oldest unread block so latency cannot accumulate
+        q->head = (q->head + 1) % QUEUE_CAPACITY;
+        q->numElements--;
     }
+    q->slots[q->tail] = *block;
+
+    q->tail = (q->tail + 1) % QUEUE_CAPACITY;
+    q->numElements++;
+
+    pthread_cond_signal(&q->notEmpty);
     pthread_mutex_unlock(&q->mutex);
 
-    return status;
-
+    return true;
 }
 
 
@@ -309,11 +308,11 @@ void *detectPitch(void *args)
                 ma_bpf2_process_pcm_frames(detectorData->filter, detectorData->workplace->buff0, block.data, block.count);
             }
             else {
-                detectorData->workplace->buff0 = block.data;
+                memcpy(detectorData->workplace->buff0, block.data, block.count * sizeof(float));
             }
             float currFreq = YINPitchDetectionSinglePass(detectorData->workplace->buff0, block.count, SAMPLE_RATE, detectorData->workplace);
             // float currFreq = autoCorrelationPitchDetection(detectorData->workplace->buff0, count, SAMPLE_RATE, detectorData->workplace);
-            currFreq = isfinite(currFreq) ? currFreq : pitchDetectorsData->freq;
+            currFreq = isfinite(currFreq) ? currFreq : detectorData->freq;
             detectorData->freq = Lerp(detectorData->freq, currFreq, 0.9); // Smooth transitions
             float targetFreq = detectorData->targetFreq;
             if (isnan(targetFreq))
@@ -424,11 +423,9 @@ int main(void)
     atomic_store(&userData.running, true);
 
     // atomic_store(&userData.singleNote, false);
-    atomic_store(&userData.singleNote, true);
+    // atomic_store(&userData.singleNote, true);
     Queue *q = malloc(sizeof(Queue));
     userData.singleNoteQueue = q;
-
-    pthread_create(&dispatcherId, NULL, dispacher, &userData);
 
     for (int i = 0; i < 6; i++)
     {
@@ -447,6 +444,8 @@ int main(void)
     singleNoteWorkerData.data = &singleDetectorData;
     singleNoteWorkerData.queue = userData.singleNoteQueue;
     pthread_create(&singleNoteWorkerData.id, NULL, detectPitch, &singleNoteWorkerData);
+
+    pthread_create(&dispatcherId, NULL, dispacher, &userData);
 
 
     const char fmt[] = "%s (%02.0f)";

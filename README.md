@@ -37,7 +37,8 @@ The repo is created from SasLuca [template](https://github.com/SasLuca/raylib-cm
 
 # AI usage declaration
 
-Google Gemini was used to review the code and debugging assistance.
+Google Gemini was used to review the code, debugging assistance and improving
+performance.
 
 Perplexity was used to assist with creating the multithreading pull.
 
