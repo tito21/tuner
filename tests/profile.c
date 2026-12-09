@@ -9,13 +9,6 @@
 
 #define Q_FACTOR 0.7071067811865475f
 
-uint64_t currentTime()
-{
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 
 int main()
 {

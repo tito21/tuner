@@ -40,24 +40,6 @@ typedef struct _PitchDetectionData {
 } PitchDetectionData;
 
 
-typedef struct _Block {
-    float data[FRAME_COUNT];
-    size_t count;
-    uint64_t timestamp;
-} Block;
-
-
-typedef struct _Queue {
-    Block slots[QUEUE_CAPACITY];
-    size_t head;
-    size_t tail;
-    size_t numElements;
-
-    pthread_mutex_t mutex;
-    pthread_cond_t notEmpty;
-    pthread_cond_t notFull;
-} Queue;
-
 
 typedef struct _WorkerData {
     pthread_t id;
@@ -81,90 +63,6 @@ static WorkerData workersData[6];
 
 static PitchDetectionData singleDetectorData;
 static WorkerData singleNoteWorkerData;
-
-
-uint64_t currentTime()
-{
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-
-void queueInit(Queue *q)
-{
-    memset(q, 0, sizeof(*q));
-    pthread_mutex_init(&q->mutex, NULL);
-    pthread_cond_init(&q->notEmpty, NULL);
-    pthread_cond_init(&q->notFull, NULL);
-}
-
-
-void queueUninit(Queue *q)
-{
-    pthread_mutex_destroy(&q->mutex);
-    pthread_cond_destroy(&q->notEmpty);
-    pthread_cond_destroy(&q->notFull);
-}
-
-
-bool queueGet(Queue *q, Block *block)
-{
-    bool status = false;
-
-    struct timespec timeout;
-
-    clock_gettime(CLOCK_REALTIME, &timeout);
-    timeout.tv_nsec += 50 * 1000000;
-    if (timeout.tv_nsec >= 1000000000) {
-        timeout.tv_sec++;
-        timeout.tv_nsec -= 1000000000;
-    }
-
-    pthread_mutex_lock(&q->mutex);
-
-    while (q->numElements == 0 && userData.running) {
-        if (pthread_cond_timedwait(&q->notEmpty, &q->mutex, &timeout) != 0) {
-            break;
-        }
-    }
-
-    if (q->numElements > 0)
-    {
-        *block = q->slots[q->head];
-        q->head = (q->head + 1) % QUEUE_CAPACITY;
-        q->numElements--;
-
-        status = true;
-
-        pthread_cond_signal(&q->notFull);
-
-    }
-    pthread_mutex_unlock(&q->mutex);
-
-    return status;
-}
-
-
-bool queuePush(Queue *q, Block *block)
-{
-    pthread_mutex_lock(&q->mutex);
-    if (q->numElements == QUEUE_CAPACITY)
-    {
-        // Drop the oldest unread block so latency cannot accumulate
-        q->head = (q->head + 1) % QUEUE_CAPACITY;
-        q->numElements--;
-    }
-    q->slots[q->tail] = *block;
-
-    q->tail = (q->tail + 1) % QUEUE_CAPACITY;
-    q->numElements++;
-
-    pthread_cond_signal(&q->notEmpty);
-    pthread_mutex_unlock(&q->mutex);
-
-    return true;
-}
 
 
 void pitchDetectorInit(PitchDetectionData *detector)
@@ -301,7 +199,7 @@ void *detectPitch(void *args)
     Block block;
     while (userData.running)
     {
-        if (queueGet(queue, &block))
+        if (queueGet(queue, &block, userData.running))
         {
             if (detectorData->filter != NULL)
             {
@@ -422,7 +320,7 @@ int main(void)
 
     atomic_store(&userData.running, true);
 
-    // atomic_store(&userData.singleNote, false);
+    atomic_store(&userData.singleNote, false);
     // atomic_store(&userData.singleNote, true);
     Queue *q = malloc(sizeof(Queue));
     userData.singleNoteQueue = q;
@@ -511,6 +409,7 @@ int main(void)
         pthread_mutex_unlock(&workersData[i].queue->mutex);
 
         pthread_join(workersData[i].id, NULL);
+
         ma_bpf2_uninit(pitchDetectorsData[i].filter, NULL);
         printf("Filter free\n");
         workplace_uninit(pitchDetectorsData[i].workplace);
