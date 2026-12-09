@@ -38,6 +38,11 @@ target_include_directories(profile PRIVATE ${PROJECT_INCLUDE})
 target_link_libraries(profile PRIVATE raylib)
 
 
+# Add test/fft_test executable
+add_executable(fft_test "${CMAKE_CURRENT_LIST_DIR}/tests/fft.c" "${CMAKE_CURRENT_LIST_DIR}/sources/fft.c" "${CMAKE_CURRENT_LIST_DIR}/sources/utils.c")
+target_include_directories(fft_test PRIVATE ${PROJECT_INCLUDE})
+
+
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(BUILD_FLAGS "-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer")
 elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
