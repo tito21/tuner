@@ -11,6 +11,7 @@
 #include "pitchDetection.h"
 #include "display.h"
 #include "utils.h"
+#include "fft.h"
 
 #define SCREEN_WIDTH (450)
 #define SCREEN_HEIGHT (800)
@@ -40,11 +41,17 @@ typedef struct _PitchDetectionData {
 } PitchDetectionData;
 
 
+typedef struct _ClassifierData {
+    float *input;
+    WorkplaceComplex *workplace;
+} ClassifierData;
+
 
 typedef struct _WorkerData {
     pthread_t id;
     Queue *queue;
-    PitchDetectionData *data;
+    PitchDetectionData *pitchData;
+    ClassifierData *classData;
 } WorkerData;
 
 
@@ -52,8 +59,10 @@ typedef struct _AudioPipeline {
     ma_pcm_rb ring;
     Queue *queue[6];
     Queue *singleNoteQueue;
+    Queue *classQueue;
     atomic_bool running;
     atomic_bool singleNote;
+    atomic_bool noise;
 } AudioPipeline;
 
 
@@ -63,6 +72,9 @@ static WorkerData workersData[6];
 
 static PitchDetectionData singleDetectorData;
 static WorkerData singleNoteWorkerData;
+
+static ClassifierData classData;
+static WorkerData classWorkerData;
 
 
 void pitchDetectorInit(PitchDetectionData *detector)
@@ -164,6 +176,14 @@ void *dispacher(void *args)
 
         printf("Start coping\n");
         uint64_t start = currentTime();
+
+        // Always copy to the classifier
+        Block block;
+        memcpy(block.data, buf, FRAME_COUNT * sizeof(float));
+        block.count = FRAME_COUNT;
+        block.timestamp = currentTime();
+        queuePush(pipeline->classQueue, &block);
+
         if (atomic_load(&pipeline->singleNote))
         {
             Block block;
@@ -194,12 +214,17 @@ void *detectPitch(void *args)
 {
     WorkerData *workerData = (WorkerData *)args;
     Queue *queue = workerData->queue;
-    PitchDetectionData* detectorData = workerData->data;
+    PitchDetectionData* detectorData = workerData->pitchData;
 
     Block block;
-    while (userData.running)
+    while (atomic_load(&userData.running))
     {
-        if (queueGet(queue, &block, userData.running))
+        if (atomic_load(&userData.noise))
+        {
+            continue;
+        }
+
+        if (queueGet(queue, &block, atomic_load(&userData.running)))
         {
             if (detectorData->filter != NULL)
             {
@@ -222,6 +247,50 @@ void *detectPitch(void *args)
             uint64_t end = currentTime();
             detectorData->latency_ns = end - block.timestamp;
             // printf("Start %llu, End %llu, Latency %llu\n", block.timestamp, end, detectorData->latency_ns);
+        }
+    }
+
+    return NULL;
+}
+
+void *classifySound(void *args)
+{
+
+    WorkerData *workerData = (WorkerData *)args;
+    Queue *queue = workerData->queue;
+    ClassifierData* classData = workerData->classData;
+
+    Block block;
+    while (atomic_load(&userData.running))
+    {
+        if (queueGet(queue, &block, atomic_load(&userData.running)))
+        {
+            float2complex(block.data, classData->workplace->buff0, block.count);
+            fftImplace(classData->workplace->buff0, block.count);
+            spectrumSquare(classData->workplace->buff0, classData->workplace->buff1, block.count);
+            size_t i_max = argmax(classData->workplace->buff1, block.count);
+            float alpha = 0.1f * classData->workplace->buff1[i_max];
+
+            int numPeaks = numRelMax(classData->workplace->buff1, alpha, block.count);
+            printf("Number of peaks detected %d\n", numPeaks);
+            printf("Max spectrum: %f pos: %zu\n", classData->workplace->buff1[i_max], i_max);
+
+            if (numPeaks > 15)
+            {
+                // Multiple strings
+                atomic_store(&userData.singleNote, false);
+                atomic_store(&userData.noise, false);
+            }
+            else if (classData->workplace->buff1[i_max] < 1.0f)
+            {
+                // No sound
+                atomic_store(&userData.noise, true);
+            }
+            else {
+                // Single string
+                atomic_store(&userData.singleNote, true);
+                atomic_store(&userData.noise, false);
+            }
         }
     }
 
@@ -319,17 +388,21 @@ int main(void)
     printf("Device started\n");
 
     atomic_store(&userData.running, true);
-
+    atomic_store(&userData.noise, true);
     atomic_store(&userData.singleNote, false);
     // atomic_store(&userData.singleNote, true);
     Queue *q = malloc(sizeof(Queue));
     userData.singleNoteQueue = q;
 
+    Queue *qClass = malloc(sizeof(Queue));
+    userData.classQueue = qClass;
+
     for (int i = 0; i < 6; i++)
     {
         queueInit(userData.queue[i]);
-        workersData[i].data = &pitchDetectorsData[i];
+        workersData[i].pitchData = &pitchDetectorsData[i];
         workersData[i].queue = userData.queue[i];
+        workersData[i].classData = NULL;
         pthread_create(&workersData[i].id, NULL, detectPitch, &workersData[i]);
     }
 
@@ -339,9 +412,20 @@ int main(void)
     singleDetectorData.targetNoteName = NULL;
 
     queueInit(userData.singleNoteQueue);
-    singleNoteWorkerData.data = &singleDetectorData;
+    singleNoteWorkerData.pitchData = &singleDetectorData;
+    singleNoteWorkerData.classData = NULL;
     singleNoteWorkerData.queue = userData.singleNoteQueue;
     pthread_create(&singleNoteWorkerData.id, NULL, detectPitch, &singleNoteWorkerData);
+
+
+    classData.workplace = workplaceComplex_init(FRAME_COUNT);
+
+    queueInit(userData.classQueue);
+    classWorkerData.pitchData = NULL;
+    classWorkerData.classData = &classData;
+    classWorkerData.queue = userData.classQueue;
+    pthread_create(&classWorkerData.id, NULL, classifySound, &classWorkerData);
+
 
     pthread_create(&dispatcherId, NULL, dispacher, &userData);
 
@@ -401,6 +485,22 @@ int main(void)
     pthread_mutex_unlock(&singleNoteWorkerData.queue->mutex);
     queueUninit(singleNoteWorkerData.queue);
     free(singleNoteWorkerData.queue);
+
+    pthread_join(singleNoteWorkerData.id, NULL);
+
+
+    pthread_mutex_lock(&classWorkerData.queue->mutex);
+    pthread_cond_broadcast(&classWorkerData.queue->notEmpty);
+    pthread_mutex_unlock(&classWorkerData.queue->mutex);
+
+    pthread_join(classWorkerData.id, NULL);
+
+    workplaceComplex_uninit(classData.workplace);
+    printf("workplace free\n");
+
+    queueUninit(classWorkerData.queue);
+    free(classWorkerData.queue);
+
 
     for (int i = 0; i < 6; i++)
     {

@@ -5,6 +5,8 @@
 
 #include <pthread.h>
 
+#include "fft.h"
+
 #ifndef QUEUE_CAPACITY
 #define QUEUE_CAPACITY 1
 #endif
@@ -25,6 +27,14 @@ typedef struct _Workplace {
 Workplace *workplace_init(size_t num);
 void workplace_uninit(Workplace *workplace);
 
+
+typedef struct _WorkplaceComplex {
+    FloatComplex *buff0;
+    float *buff1; // The second buffer is the spectrum
+} WorkplaceComplex;
+
+WorkplaceComplex *workplaceComplex_init(size_t num);
+void workplaceComplex_uninit(WorkplaceComplex *workplace);
 
 uint64_t currentTime();
 

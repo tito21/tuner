@@ -76,3 +76,24 @@ void fftImplace(FloatComplex *arr, size_t n)
     }
 
 }
+
+void spectrumSquare(FloatComplex *in, float *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        out[i] = in[i].real * in[i].real + in[i].imag * in[i].imag;
+    }
+}
+
+int numRelMax(float *in, float alpha, size_t n)
+{
+    int numPeaks = 0;
+    for (size_t i = 1; i < n - 1; i++)
+    {
+        if ((in[i] > in[i + 1]) && (in[i] > in[i - 1]) && (in[i] > alpha))
+        {
+            numPeaks += 1;
+        }
+    }
+    return numPeaks;
+}

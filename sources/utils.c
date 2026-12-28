@@ -7,7 +7,7 @@
 
 Workplace *workplace_init(size_t num)
 {
-    Workplace *workplace = malloc(sizeof(*workplace));
+    Workplace *workplace = malloc(sizeof(Workplace));
     float *out0 = calloc(num, sizeof(float));
     float *out1 = calloc(num, sizeof(float));
     float *out2 = calloc(num, sizeof(float));
@@ -33,6 +33,32 @@ void workplace_uninit(Workplace *workplace)
     free(workplace->buff0);
     free(workplace->buff1);
     free(workplace->buff2);
+    free(workplace);
+}
+
+WorkplaceComplex *workplaceComplex_init(size_t num)
+{
+    WorkplaceComplex *workplace = malloc(sizeof(WorkplaceComplex));
+    FloatComplex *out0 = calloc(num, sizeof(FloatComplex));
+    float *out1 = calloc(num, sizeof(float));
+    if (out0 == NULL || out1 == NULL || workplace == NULL)
+    {
+        perror("Error initializing the workplace buffer");
+        free(out0);
+        free(out1);
+        free(workplace);
+        return NULL;
+    }
+
+    workplace->buff0 = out0;
+    workplace->buff1 = out1;
+    return workplace;
+}
+
+void workplaceComplex_uninit(WorkplaceComplex *workplace)
+{
+    free(workplace->buff0);
+    free(workplace->buff1);
     free(workplace);
 }
 

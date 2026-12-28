@@ -2,15 +2,17 @@
 
 # Pitch detection
 
-The pitch detection uses the YIN algorithm (de Cheveigné & Kawahara, 2002)
+The pitch detection uses the YIN algorithm (de Cheveigné & Kawahara, 2002). To
+detect the pitch of multiple strings the signal is first filtered with a band
+pass filter and then the pitch detection is run.
 
 # TODO
 
 - [ ] Add GUI to configure the notes
 - [ ] Measure the accuracy of the algorithm
 - [ ] Configure and build as an Android App
-- [ ] Switch to single string mode one only one string is played
-- [ ] Stop detection if silence (hold previous note)
+- [x] Switch to single string mode one only one string is played
+- [x] Stop detection if silence (hold previous note)
 
 
 # Build
@@ -33,7 +35,7 @@ cmake --build debug
 ./debug/poly_tuner
 ```
 
-The repo is created from SasLuca [template](https://github.com/SasLuca/raylib-cmake-template)
+The repo is created from SasLuca's [template](https://github.com/SasLuca/raylib-cmake-template)
 
 # AI usage declaration
 
